@@ -1,7 +1,7 @@
 {
   "name": "ts-remote-desk",
   "type": "module",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Zero-storage Remote Desk protocol, WebSocket relay, macOS display capture, CoreGraphics input injection, and session manager for Bun and TypeScript.",
   "author": "Chris Breuer <chris@stacksjs.org>",
   "license": "MIT",
