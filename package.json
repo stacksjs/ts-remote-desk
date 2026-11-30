@@ -1,0 +1,66 @@
+{
+  "name": "ts-remote-desk",
+  "type": "module",
+  "version": "0.0.0",
+  "description": "Zero-storage Remote Desk protocol, WebSocket relay, macOS display capture, CoreGraphics input injection, and session manager for Bun and TypeScript.",
+  "author": "Chris Breuer <chris@stacksjs.org>",
+  "license": "MIT",
+  "homepage": "https://github.com/stacksjs/ts-remote-desk#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stacksjs/ts-remote-desk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/stacksjs/ts-remote-desk/issues"
+  },
+  "keywords": [
+    "remote-desk",
+    "remote-desktop",
+    "screen-sharing",
+    "anydesk",
+    "websocket",
+    "bun",
+    "typescript",
+    "stacks"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    }
+  },
+  "module": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "bin": {
+    "ts-remote-desk": "./dist/bin/cli.js"
+  },
+  "files": [
+    "README.md",
+    "dist"
+  ],
+  "scripts": {
+    "build": "bun --bun run build.ts",
+    "prepare": "test -f dist/src/index.js || bun --bun run build.ts",
+    "fresh": "bunx rimraf node_modules/ bun.lock && bun i",
+    "prepublishOnly": "bun --bun run build",
+    "test": "bun test",
+    "lint": "bunx --bun pickier .",
+    "lint:fix": "bunx --bun pickier . --fix",
+    "changelog": "bunx @stacksjs/logsmith --verbose",
+    "changelog:generate": "bunx @stacksjs/logsmith --output CHANGELOG.md",
+    "release": "bunx --bun @stacksjs/bumpx prompt --recursive",
+    "release:patch": "bunx --bun @stacksjs/bumpx patch --commit --tag --push --yes",
+    "release:minor": "bunx --bun @stacksjs/bumpx minor --commit --tag --push --yes",
+    "release:major": "bunx --bun @stacksjs/bumpx major --commit --tag --push --yes",
+    "typecheck": "bun --bun tsc --noEmit",
+    "format": "bunx --bun pickier . --format",
+    "format:fix": "bunx --bun pickier . --format --write"
+  },
+  "devDependencies": {
+    "better-dx": "^0.2.40",
+    "bun-plugin-dtsx": "^0.11.38"
+  },
+  "overrides": {
+    "typescript": "^7.0.2"
+  }
+}
