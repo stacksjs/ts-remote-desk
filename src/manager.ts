@@ -42,11 +42,15 @@ import {
 import { DeskRelay } from './relay'
 import { DEFAULT_DESK_PERMISSIONS } from './types'
 
+export const DEFAULT_CLOUD_RELAY_URL = 'wss://relay.desk.localtunnel.dev/desk/ws'
+
 export interface DeskManagerOptions {
   /** Directory for desk-config.json, address-book.json, and recent sessions. */
   dataDir?: string
   /** Optional device public key to deterministically derive the initial 9-digit Desk ID. */
   publicKey?: string
+  /** Default relay URL when no relayUrl is persisted yet (defaults to local loopback relay). */
+  defaultRelayUrl?: string
 }
 
 function defaultSupportDir(): string {
@@ -134,6 +138,11 @@ export class DeskManager {
   private hostWs: WebSocket | null = null
   private viewerWs: WebSocket | null = null
   private hosting = false
+  private wantHost = false
+  private hostReconnectAttempt = 0
+  private hostReconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private hostHeartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private viewerHeartbeatTimer: ReturnType<typeof setInterval> | null = null
   private captureTimer: ReturnType<typeof setInterval> | null = null
   private captureInFlight = false
   private hostSessionId: string | null = null
@@ -165,10 +174,12 @@ export class DeskManager {
 
   private readonly dataDir: string
   private readonly initialPublicKey?: string
+  private readonly defaultRelayUrl: string
 
   constructor(options: DeskManagerOptions = {}) {
     this.dataDir = options.dataDir || defaultSupportDir()
     this.initialPublicKey = options.publicKey
+    this.defaultRelayUrl = (options.defaultRelayUrl || '').trim()
     this.localRelay.start()
     this.config = this.loadConfig()
     this.addressBook = this.loadAddressBook()
@@ -271,6 +282,12 @@ export class DeskManager {
 
   async startHosting(): Promise<{ success: boolean, error?: string, desk: DeskStateSnapshot }> {
     this.stopHosting()
+    this.wantHost = true
+    this.hostReconnectAttempt = 0
+    return this.openHostSocket()
+  }
+
+  private openHostSocket(): Promise<{ success: boolean, error?: string, desk: DeskStateSnapshot }> {
     const url = this.effectiveRelayUrl()
 
     return new Promise((resolve) => {
@@ -281,7 +298,7 @@ export class DeskManager {
       const timeout = setTimeout(() => {
         if (settled) return
         settled = true
-        this.stopHosting()
+        this.closeHostSocketOnly()
         resolve({ success: false, error: `Could not reach Desk relay at ${url}`, desk: this.snapshot() })
       }, 6000)
 
@@ -306,6 +323,8 @@ export class DeskManager {
 
         if (msg.type === 'host-registered') {
           this.hosting = true
+          this.hostReconnectAttempt = 0
+          this.startHostHeartbeat(ws)
           if (!settled) {
             settled = true
             clearTimeout(timeout)
@@ -350,27 +369,75 @@ export class DeskManager {
         if (!settled) {
           settled = true
           clearTimeout(timeout)
-          this.stopHosting()
+          this.closeHostSocketOnly()
           resolve({ success: false, error: `Relay connection error (${url})`, desk: this.snapshot() })
         }
       })
 
       ws.addEventListener('close', () => {
+        if (this.hostWs !== ws)
+          return
+        this.stopHostHeartbeat()
         this.hosting = false
         this.stopHostStream()
+        this.hostWs = null
+        if (this.wantHost && settled)
+          this.scheduleHostReconnect()
       })
     })
   }
 
-  stopHosting(): DeskStateSnapshot {
+  private startHostHeartbeat(ws: WebSocket): void {
+    this.stopHostHeartbeat()
+    this.hostHeartbeatTimer = setInterval(() => {
+      if (this.hostWs === ws && ws.readyState === WebSocket.OPEN)
+        this.sendWs(ws, { type: 'ping', ts: Date.now() })
+    }, 20_000)
+  }
+
+  private stopHostHeartbeat(): void {
+    if (this.hostHeartbeatTimer) {
+      clearInterval(this.hostHeartbeatTimer)
+      this.hostHeartbeatTimer = null
+    }
+  }
+
+  private scheduleHostReconnect(): void {
+    if (!this.wantHost || this.hostReconnectTimer)
+      return
+    const delayMs = Math.min(15_000, 1000 * 2 ** this.hostReconnectAttempt)
+    this.hostReconnectAttempt += 1
+    this.hostReconnectTimer = setTimeout(() => {
+      this.hostReconnectTimer = null
+      if (!this.wantHost)
+        return
+      void this.openHostSocket().then((res) => {
+        if (!res.success && this.wantHost)
+          this.scheduleHostReconnect()
+      })
+    }, delayMs)
+  }
+
+  private closeHostSocketOnly(): void {
+    this.stopHostHeartbeat()
     this.stopHostStream()
     this.hosting = false
-    this.incomingRequest = null
     if (this.hostWs) {
-      try { this.hostWs.close() }
-      catch {}
+      const prev = this.hostWs
       this.hostWs = null
+      try { prev.close() }
+      catch {}
     }
+  }
+
+  stopHosting(): DeskStateSnapshot {
+    this.wantHost = false
+    if (this.hostReconnectTimer) {
+      clearTimeout(this.hostReconnectTimer)
+      this.hostReconnectTimer = null
+    }
+    this.incomingRequest = null
+    this.closeHostSocketOnly()
     return this.snapshot()
   }
 
@@ -591,6 +658,7 @@ export class DeskManager {
         this.session.state = 'awaiting-approval'
         this.pingSentAt = Date.now()
         this.sendWs(ws, { type: 'ping', ts: this.pingSentAt })
+        this.startViewerHeartbeat(ws)
         this.sendWs(ws, {
           type: 'connect-request',
           requestId,
@@ -697,14 +765,34 @@ export class DeskManager {
       })
 
       ws.addEventListener('close', () => {
+        if (this.viewerWs === ws) {
+          this.stopViewerHeartbeat()
+          this.viewerWs = null
+        }
         if (this.session.direction === 'outgoing' && this.session.state !== 'error')
           this.resetSession()
       })
     })
   }
 
+  private startViewerHeartbeat(ws: WebSocket): void {
+    this.stopViewerHeartbeat()
+    this.viewerHeartbeatTimer = setInterval(() => {
+      if (this.viewerWs === ws && ws.readyState === WebSocket.OPEN)
+        this.sendWs(ws, { type: 'ping', ts: Date.now() })
+    }, 20_000)
+  }
+
+  private stopViewerHeartbeat(): void {
+    if (this.viewerHeartbeatTimer) {
+      clearInterval(this.viewerHeartbeatTimer)
+      this.viewerHeartbeatTimer = null
+    }
+  }
+
   disconnectSession(reason?: string): DeskStateSnapshot {
     const activeId = this.session.sessionId
+    this.stopViewerHeartbeat()
     if (this.viewerWs) {
       if (activeId)
         this.sendWs(this.viewerWs, { type: 'disconnect', sessionId: activeId, reason })
@@ -894,7 +982,7 @@ export class DeskManager {
     const fallback: DeskConfig = {
       deskId: this.initialPublicKey ? deriveDeskId(this.initialPublicKey) : generateDeskId(),
       alias: os.hostname().replace(/\.local$/, ''),
-      relayUrl: '',
+      relayUrl: this.defaultRelayUrl,
       accessMode: 'prompt',
       unattendedPinHash: null,
       defaultPermissions: { ...DEFAULT_DESK_PERMISSIONS },
