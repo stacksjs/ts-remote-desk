@@ -59,7 +59,7 @@
     "format:fix": "bunx --bun pickier . --format --write"
   },
   "devDependencies": {
-    "better-dx": "^0.2.40",
+    "better-dx": "^0.2.44",
     "bun-plugin-dtsx": "^0.11.38"
   },
   "overrides": {
