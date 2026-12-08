@@ -15,11 +15,16 @@ function readFlag(name: string, fallback: string): string {
 
 if (command === 'relay') {
   const host = readFlag('--host', '0.0.0.0')
-  const port = Number.parseInt(readFlag('--port', '4443'), 10)
+  const rawPort = readFlag('--port', '4443')
+  const port = Number(rawPort)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error(`Invalid --port value "${rawPort}": expected an integer between 1 and 65535`)
+    process.exit(1)
+  }
   const relay = new DeskRelay({ host, port })
   relay.start()
   console.log(`ts-remote-desk relay listening on ws://${host}:${relay.port}`)
-  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     process.on(sig, () => {
       relay.stop()
       process.exit(0)
