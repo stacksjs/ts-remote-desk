@@ -14,6 +14,7 @@ import process from 'node:process'
 import type {
   DeskAccessMode,
   DeskAddressEntry,
+  DeskDisplayInfo,
   DeskFrame,
   DeskIncomingRequest,
   DeskInputEvent,
@@ -25,9 +26,12 @@ import type {
 import {
   captureDisplayFrame,
   checkMacOSPermissions,
+  getLogicalDisplaySize,
   injectInputEvent,
+  listDisplays,
   openPermissionSettings,
   readSystemClipboard,
+  resetInputState,
   writeSystemClipboard,
 } from './capture'
 import {
@@ -47,11 +51,27 @@ export const DEFAULT_CLOUD_RELAY_URL = 'wss://relay.desk.localtunnel.dev/desk/ws
 export interface DeskManagerOptions {
   /** Directory for desk-config.json, address-book.json, and recent sessions. */
   dataDir?: string
+  /** Directory for files received via Remote Desk file transfer (defaults to ~/Downloads/RemoteDesk). */
+  downloadsDir?: string
   /** Optional device public key to deterministically derive the initial 9-digit Desk ID. */
   publicKey?: string
   /** Default relay URL when no relayUrl is persisted yet (defaults to local loopback relay). */
   defaultRelayUrl?: string
+  /** Max decoded file transfer size in bytes (default 20 MiB). */
+  maxFileBytes?: number
+  /** Max failed unattended PIN attempts per peer within the window before lockout (default 5). */
+  pinLockoutMaxAttempts?: number
+  /** Window for counting failed PIN attempts in ms (default 5 minutes). */
+  pinLockoutWindowMs?: number
+  /** Duration of unattended PIN lockout in ms (default 60 seconds). */
+  pinLockoutDurationMs?: number
+  /** Auto-expire unanswered incoming requests after this many ms (default 60 seconds). */
+  incomingRequestTtlMs?: number
 }
+
+export type DeskManagerEvent =
+  | { type: 'snapshot', snapshot: DeskStateSnapshot }
+  | { type: 'frame', frame: DeskFrame, snapshot: DeskStateSnapshot }
 
 function defaultSupportDir(): string {
   const override = process.env.REMOTE_DESK_DATA_DIR || process.env.BUDDYVPN_SUPPORT_DIR
@@ -110,6 +130,8 @@ export interface DeskStateSnapshot {
   hasUnattendedPin: boolean
   defaultPermissions: DeskPermissions
   quality: DeskQuality
+  activeDisplay: number
+  displays: DeskDisplayInfo[]
   systemPermissions: ReturnType<typeof checkMacOSPermissions>
   incomingRequest: DeskIncomingRequest | null
   session: DeskSessionInfo
@@ -132,9 +154,9 @@ export class DeskManager {
   private recentSessions: DeskRecentSession[] = []
   private readonly transfers: DeskStateSnapshot['transfers'] = []
 
-  // Embedded local relay so two local/VPN/LAN instances can connect immediately
-  // even when no external cloud relay URL is configured.
+  // Embedded local relay started lazily when no external relay URL is configured.
   private readonly localRelay: DeskRelay = new DeskRelay({ host: '127.0.0.1', port: 0 })
+  private localRelayStarted = false
   private hostWs: WebSocket | null = null
   private viewerWs: WebSocket | null = null
   private hosting = false
@@ -143,16 +165,20 @@ export class DeskManager {
   private hostReconnectTimer: ReturnType<typeof setTimeout> | null = null
   private hostHeartbeatTimer: ReturnType<typeof setInterval> | null = null
   private viewerHeartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private incomingRequestTimer: ReturnType<typeof setTimeout> | null = null
   private captureTimer: ReturnType<typeof setInterval> | null = null
   private captureInFlight = false
   private hostSessionId: string | null = null
   private hostSessionPermissions: DeskPermissions = { ...DEFAULT_DESK_PERMISSIONS }
   private hostFrameSeq = 0
-  private hostScreenSize = { width: 1440, height: 900 }
+  private activeDisplay = 1
+  private hostScreenSize = getLogicalDisplaySize(1)
   private incomingRequest: DeskIncomingRequest | null = null
   private latestFrame: DeskFrame | null = null
   private frameTimes: number[] = []
   private pingSentAt = 0
+  private readonly pinFailures = new Map<string, { count: number, firstFailedAt: number, lockedUntil: number }>()
+  private readonly listeners = new Set<(event: DeskManagerEvent) => void>()
 
   private session: DeskSessionInfo = {
     sessionId: null,
@@ -173,14 +199,25 @@ export class DeskManager {
   }
 
   private readonly dataDir: string
+  private readonly downloadsDir: string
   private readonly initialPublicKey?: string
   private readonly defaultRelayUrl: string
+  private readonly maxFileBytes: number
+  private readonly pinLockoutMaxAttempts: number
+  private readonly pinLockoutWindowMs: number
+  private readonly pinLockoutDurationMs: number
+  private readonly incomingRequestTtlMs: number
 
   constructor(options: DeskManagerOptions = {}) {
     this.dataDir = options.dataDir || defaultSupportDir()
+    this.downloadsDir = options.downloadsDir || path.join(os.homedir(), 'Downloads', 'RemoteDesk')
     this.initialPublicKey = options.publicKey
     this.defaultRelayUrl = (options.defaultRelayUrl || '').trim()
-    this.localRelay.start()
+    this.maxFileBytes = options.maxFileBytes ?? 20 * 1024 * 1024
+    this.pinLockoutMaxAttempts = options.pinLockoutMaxAttempts ?? 5
+    this.pinLockoutWindowMs = options.pinLockoutWindowMs ?? 5 * 60_000
+    this.pinLockoutDurationMs = options.pinLockoutDurationMs ?? 60_000
+    this.incomingRequestTtlMs = options.incomingRequestTtlMs ?? 60_000
     this.config = this.loadConfig()
     this.addressBook = this.loadAddressBook()
     this.recentSessions = this.loadRecentSessions()
@@ -199,12 +236,55 @@ export class DeskManager {
   }
 
   get localRelayUrl(): string {
+    return this.localRelayStarted ? `ws://127.0.0.1:${this.localRelay.port}` : ''
+  }
+
+  get isLocalRelayRunning(): boolean {
+    return this.localRelayStarted
+  }
+
+  ensureLocalRelay(): string {
+    if (!this.localRelayStarted) {
+      this.localRelay.start()
+      this.localRelayStarted = true
+    }
     return `ws://127.0.0.1:${this.localRelay.port}`
   }
 
   private effectiveRelayUrl(explicit?: string): string {
     const candidate = (explicit ?? this.config.relayUrl ?? '').trim()
-    return candidate || this.localRelayUrl
+    return candidate || this.ensureLocalRelay()
+  }
+
+  subscribe(listener: (event: DeskManagerEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private emitSnapshot(): void {
+    if (this.listeners.size === 0)
+      return
+    const snapshot = this.snapshot()
+    for (const listener of this.listeners) {
+      try {
+        listener({ type: 'snapshot', snapshot })
+      }
+      catch {}
+    }
+  }
+
+  private emitFrame(frame: DeskFrame): void {
+    if (this.listeners.size === 0)
+      return
+    const snapshot = this.snapshot()
+    for (const listener of this.listeners) {
+      try {
+        listener({ type: 'frame', frame, snapshot })
+      }
+      catch {}
+    }
   }
 
   snapshot(): DeskStateSnapshot {
@@ -220,6 +300,8 @@ export class DeskManager {
       hasUnattendedPin: Boolean(this.config.unattendedPinHash),
       defaultPermissions: { ...this.config.defaultPermissions },
       quality: this.config.quality,
+      activeDisplay: this.activeDisplay,
+      displays: listDisplays(),
       systemPermissions: checkMacOSPermissions(),
       incomingRequest: this.incomingRequest,
       session: { ...this.session, permissions: { ...this.session.permissions } },
@@ -240,6 +322,10 @@ export class DeskManager {
     quality: DeskQuality
     defaultPermissions: Partial<DeskPermissions>
   }>): DeskStateSnapshot {
+    const prevRelay = this.config.relayUrl
+    const prevMode = this.config.accessMode
+    const prevQuality = this.config.quality
+
     if (typeof patch.alias === 'string' && patch.alias.trim())
       this.config.alias = patch.alias.trim().slice(0, 64)
     if (typeof patch.relayUrl === 'string')
@@ -260,8 +346,26 @@ export class DeskManager {
       }
     }
     this.saveConfig()
-    if (this.hosting)
+    if (this.hosting && (this.config.relayUrl !== prevRelay || this.config.accessMode !== prevMode))
       void this.startHosting()
+    else if (this.hostSessionId && this.config.quality !== prevQuality)
+      this.startHostStream()
+    this.emitSnapshot()
+    return this.snapshot()
+  }
+
+  setDisplay(displayIndex: number): DeskStateSnapshot {
+    const normalized = Math.max(1, Math.floor(Number.isFinite(displayIndex) ? displayIndex : 1))
+    this.activeDisplay = normalized
+    this.hostScreenSize = getLogicalDisplaySize(this.activeDisplay)
+    if (this.viewerWs && this.session.sessionId) {
+      this.sendWs(this.viewerWs, {
+        type: 'display',
+        sessionId: this.session.sessionId,
+        display: normalized,
+      })
+    }
+    this.emitSnapshot()
     return this.snapshot()
   }
 
@@ -277,6 +381,7 @@ export class DeskManager {
         this.config.accessMode = 'unattended'
     }
     this.saveConfig()
+    this.emitSnapshot()
     return this.snapshot()
   }
 
@@ -325,6 +430,7 @@ export class DeskManager {
           this.hosting = true
           this.hostReconnectAttempt = 0
           this.startHostHeartbeat(ws)
+          this.emitSnapshot()
           if (!settled) {
             settled = true
             clearTimeout(timeout)
@@ -351,7 +457,22 @@ export class DeskManager {
         }
 
         if (msg.type === 'quality' && this.hostSessionId === msg.sessionId) {
-          this.config.quality = msg.quality
+          if (['low', 'balanced', 'high', 'lossless'].includes(msg.quality)) {
+            this.config.quality = msg.quality
+            if (this.session.direction === 'incoming')
+              this.session.quality = msg.quality
+            this.startHostStream()
+            this.emitSnapshot()
+          }
+          return
+        }
+
+        if (msg.type === 'display' && this.hostSessionId === msg.sessionId) {
+          const maxDisplay = Math.max(1, listDisplays().length)
+          const next = Math.max(1, Math.min(maxDisplay, Math.floor(Number.isFinite(msg.display) ? msg.display : 1)))
+          this.activeDisplay = next
+          this.hostScreenSize = getLogicalDisplaySize(this.activeDisplay)
+          this.emitSnapshot()
           return
         }
 
@@ -381,6 +502,7 @@ export class DeskManager {
         this.hosting = false
         this.stopHostStream()
         this.hostWs = null
+        this.emitSnapshot()
         if (this.wantHost && settled)
           this.scheduleHostReconnect()
       })
@@ -436,9 +558,18 @@ export class DeskManager {
       clearTimeout(this.hostReconnectTimer)
       this.hostReconnectTimer = null
     }
+    this.clearIncomingRequestTimer()
     this.incomingRequest = null
     this.closeHostSocketOnly()
+    this.emitSnapshot()
     return this.snapshot()
+  }
+
+  private clearIncomingRequestTimer(): void {
+    if (this.incomingRequestTimer) {
+      clearTimeout(this.incomingRequestTimer)
+      this.incomingRequestTimer = null
+    }
   }
 
   private handleIncomingRequest(msg: Extract<DeskWireMessage, { type: 'incoming-request' }>): void {
@@ -454,25 +585,92 @@ export class DeskManager {
       return
     }
 
-    // Auto-accept when unattended access is enabled and PIN checks out.
-    if (this.config.accessMode === 'unattended' && this.config.unattendedPinHash && msg.pin && verifyPin(msg.pin, this.config.unattendedPinHash)) {
-      this.acceptIncoming(msg.requestId, {
-        control: msg.requestedPermissions.control && this.config.defaultPermissions.control,
-        clipboard: msg.requestedPermissions.clipboard && this.config.defaultPermissions.clipboard,
-        fileTransfer: msg.requestedPermissions.fileTransfer && this.config.defaultPermissions.fileTransfer,
-        audio: false,
-      }, msg.peerId, msg.peerName, msg.peerOs)
+    const peerKey = normalizeDeskId(msg.peerId || '') || msg.peerId || 'unknown'
+    const now = Date.now()
+    const failure = this.pinFailures.get(peerKey)
+    if (failure && failure.lockedUntil > now) {
+      if (this.hostWs) {
+        this.sendWs(this.hostWs, {
+          type: 'connect-response',
+          requestId: msg.requestId,
+          accepted: false,
+          reason: 'Too many failed PIN attempts. Try again shortly.',
+        })
+      }
       return
     }
 
+    // Auto-accept when unattended access is enabled and PIN checks out;
+    // reject and track lockout if a wrong PIN is supplied.
+    if (this.config.accessMode === 'unattended' && this.config.unattendedPinHash && typeof msg.pin === 'string' && msg.pin.length > 0) {
+      if (verifyPin(msg.pin, this.config.unattendedPinHash)) {
+        this.pinFailures.delete(peerKey)
+        this.acceptIncoming(msg.requestId, {
+          control: msg.requestedPermissions.control && this.config.defaultPermissions.control,
+          clipboard: msg.requestedPermissions.clipboard && this.config.defaultPermissions.clipboard,
+          fileTransfer: msg.requestedPermissions.fileTransfer && this.config.defaultPermissions.fileTransfer,
+          audio: false,
+        }, msg.peerId, msg.peerName, msg.peerOs)
+        return
+      }
+
+      const prev = failure && now - failure.firstFailedAt <= this.pinLockoutWindowMs
+        ? failure
+        : { count: 0, firstFailedAt: now, lockedUntil: 0 }
+      prev.count += 1
+      const locked = prev.count >= this.pinLockoutMaxAttempts
+      if (locked)
+        prev.lockedUntil = now + this.pinLockoutDurationMs
+      this.pinFailures.set(peerKey, prev)
+
+      if (this.hostWs) {
+        this.sendWs(this.hostWs, {
+          type: 'connect-response',
+          requestId: msg.requestId,
+          accepted: false,
+          reason: locked
+            ? 'Too many failed PIN attempts. Try again shortly.'
+            : 'Invalid unattended access PIN',
+        })
+      }
+      return
+    }
+
+    // If an older incoming request is still pending, decline it cleanly before replacing.
+    if (this.incomingRequest && this.incomingRequest.requestId !== msg.requestId && this.hostWs) {
+      this.sendWs(this.hostWs, {
+        type: 'connect-response',
+        requestId: this.incomingRequest.requestId,
+        accepted: false,
+        reason: 'Superseded by a newer connection request',
+      })
+    }
+
+    this.clearIncomingRequestTimer()
     this.incomingRequest = {
       requestId: msg.requestId,
       peerId: msg.peerId,
       peerName: msg.peerName,
       peerOs: msg.peerOs,
       requestedPermissions: msg.requestedPermissions,
-      createdAt: Date.now(),
+      createdAt: now,
     }
+    this.incomingRequestTimer = setTimeout(() => {
+      this.incomingRequestTimer = null
+      if (!this.incomingRequest || this.incomingRequest.requestId !== msg.requestId)
+        return
+      this.incomingRequest = null
+      if (this.hostWs) {
+        this.sendWs(this.hostWs, {
+          type: 'connect-response',
+          requestId: msg.requestId,
+          accepted: false,
+          reason: 'Connection request timed out',
+        })
+      }
+      this.emitSnapshot()
+    }, this.incomingRequestTtlMs)
+    this.emitSnapshot()
   }
 
   respondToIncoming(input: {
@@ -484,6 +682,7 @@ export class DeskManager {
     const req = this.incomingRequest
     if (!req || req.requestId !== input.requestId)
       return this.snapshot()
+    this.clearIncomingRequestTimer()
     this.incomingRequest = null
 
     if (!input.accept) {
@@ -495,6 +694,7 @@ export class DeskManager {
           reason: 'Declined by user',
         })
       }
+      this.emitSnapshot()
       return this.snapshot()
     }
 
@@ -551,7 +751,9 @@ export class DeskManager {
       }
     }
 
+    this.hostScreenSize = getLogicalDisplaySize(this.activeDisplay)
     this.startHostStream()
+    this.emitSnapshot()
   }
 
   private startHostStream(): void {
@@ -563,10 +765,12 @@ export class DeskManager {
         return
       this.captureInFlight = true
       try {
-        const frame = await captureDisplayFrame({ quality: this.config.quality })
+        const frame = await captureDisplayFrame({
+          quality: this.config.quality,
+          display: this.activeDisplay,
+        })
         if (!frame || !this.hostWs || !this.hostSessionId)
           return
-        this.hostScreenSize = { width: frame.width, height: frame.height }
         this.hostFrameSeq += 1
         this.sendWs(this.hostWs, {
           type: 'frame',
@@ -597,10 +801,15 @@ export class DeskManager {
 
   private stopHostStream(): void {
     this.stopHostStreamTimerOnly()
+    resetInputState()
+    const hadSession = Boolean(this.hostSessionId)
     if (this.hostSessionId && this.session.direction === 'incoming') {
+      this.finalizeSessionDuration()
       this.resetSession()
     }
     this.hostSessionId = null
+    if (hadSession)
+      this.emitSnapshot()
   }
 
   async connect(input: {
@@ -695,6 +904,7 @@ export class DeskManager {
           if (!msg.accepted) {
             this.session.state = 'error'
             this.session.error = msg.reason || 'Connection declined'
+            this.emitSnapshot()
             return
           }
           const perms = msg.grantedPermissions ?? requestedPermissions
@@ -711,6 +921,7 @@ export class DeskManager {
             connectedAt: new Date().toISOString(),
             durationSeconds: 0,
           })
+          this.emitSnapshot()
           return
         }
 
@@ -731,6 +942,7 @@ export class DeskManager {
             dataUrl: msg.dataUrl,
             bytes: msg.dataUrl.length,
           }
+          this.emitFrame(this.latestFrame)
           return
         }
 
@@ -745,6 +957,7 @@ export class DeskManager {
           if (item) {
             item.ok = msg.ok
             item.path = msg.savedPath
+            this.emitSnapshot()
           }
           return
         }
@@ -757,6 +970,7 @@ export class DeskManager {
       ws.addEventListener('error', () => {
         this.session.state = 'error'
         this.session.error = `Could not reach relay at ${url}`
+        this.emitSnapshot()
         if (!settled) {
           settled = true
           clearTimeout(timeout)
@@ -769,8 +983,11 @@ export class DeskManager {
           this.stopViewerHeartbeat()
           this.viewerWs = null
         }
-        if (this.session.direction === 'outgoing' && this.session.state !== 'error')
+        if (this.session.direction === 'outgoing' && this.session.state !== 'error') {
+          this.finalizeSessionDuration()
           this.resetSession()
+          this.emitSnapshot()
+        }
       })
     })
   }
@@ -793,6 +1010,8 @@ export class DeskManager {
   disconnectSession(reason?: string): DeskStateSnapshot {
     const activeId = this.session.sessionId
     this.stopViewerHeartbeat()
+    this.finalizeSessionDuration()
+    resetInputState()
     if (this.viewerWs) {
       if (activeId)
         this.sendWs(this.viewerWs, { type: 'disconnect', sessionId: activeId, reason })
@@ -805,6 +1024,7 @@ export class DeskManager {
       this.stopHostStream()
     }
     this.resetSession()
+    this.emitSnapshot()
     return this.snapshot()
   }
 
@@ -823,6 +1043,7 @@ export class DeskManager {
     this.saveConfig()
     if (this.viewerWs && this.session.sessionId)
       this.sendWs(this.viewerWs, { type: 'quality', sessionId: this.session.sessionId, quality })
+    this.emitSnapshot()
     return this.snapshot()
   }
 
@@ -844,6 +1065,9 @@ export class DeskManager {
     const safeName = path.basename(filename).replace(/[^\w.-]+/g, '_')
     if (!safeName)
       return { success: false, error: 'Invalid filename' }
+    const estimatedBytes = Math.ceil(base64.length * 0.75)
+    if (estimatedBytes > this.maxFileBytes)
+      return { success: false, error: `File exceeds maximum allowed size (${Math.round(this.maxFileBytes / (1024 * 1024))} MiB)` }
     const transferId = randomUUID()
     this.sendWs(this.viewerWs, {
       type: 'file-data',
@@ -859,7 +1083,22 @@ export class DeskManager {
       ok: true,
       at: new Date().toISOString(),
     })
+    if (this.transfers.length > 50)
+      this.transfers.length = 50
+    this.emitSnapshot()
     return { success: true, transferId }
+  }
+
+  private resolveUniqueDestination(destDir: string, safeName: string): string {
+    const ext = path.extname(safeName)
+    const stem = ext ? safeName.slice(0, -ext.length) : safeName
+    let candidate = path.join(destDir, safeName)
+    let index = 1
+    while (fs.existsSync(candidate)) {
+      candidate = path.join(destDir, `${stem} (${index})${ext}`)
+      index += 1
+    }
+    return candidate
   }
 
   private receiveFile(msg: Extract<DeskWireMessage, { type: 'file-data' }>): void {
@@ -876,19 +1115,42 @@ export class DeskManager {
       return
     }
     try {
+      const base64 = typeof msg.base64 === 'string' ? msg.base64 : ''
+      if (Math.ceil(base64.length * 0.75) > this.maxFileBytes) {
+        this.sendWs(this.hostWs, {
+          type: 'file-ack',
+          sessionId: msg.sessionId,
+          transferId: msg.transferId,
+          ok: false,
+          error: `File exceeds maximum allowed size (${Math.round(this.maxFileBytes / (1024 * 1024))} MiB)`,
+        })
+        return
+      }
+      const data = Buffer.from(base64, 'base64')
+      if (data.byteLength > this.maxFileBytes) {
+        this.sendWs(this.hostWs, {
+          type: 'file-ack',
+          sessionId: msg.sessionId,
+          transferId: msg.transferId,
+          ok: false,
+          error: `File exceeds maximum allowed size (${Math.round(this.maxFileBytes / (1024 * 1024))} MiB)`,
+        })
+        return
+      }
       const safeName = path.basename(msg.filename).replace(/[^\w.-]+/g, '_') || `file-${Date.now()}`
-      const destDir = path.join(os.homedir(), 'Downloads', 'LocalTunnels')
-      fs.mkdirSync(destDir, { recursive: true })
-      const dest = path.join(destDir, safeName)
-      fs.writeFileSync(dest, Buffer.from(msg.base64, 'base64'))
+      fs.mkdirSync(this.downloadsDir, { recursive: true })
+      const dest = this.resolveUniqueDestination(this.downloadsDir, safeName)
+      fs.writeFileSync(dest, data)
       this.transfers.unshift({
         id: msg.transferId,
-        filename: safeName,
+        filename: path.basename(dest),
         direction: 'received',
         ok: true,
         path: dest,
         at: new Date().toISOString(),
       })
+      if (this.transfers.length > 50)
+        this.transfers.length = 50
       this.sendWs(this.hostWs, {
         type: 'file-ack',
         sessionId: msg.sessionId,
@@ -896,6 +1158,7 @@ export class DeskManager {
         ok: true,
         savedPath: dest,
       })
+      this.emitSnapshot()
     }
     catch (err: any) {
       this.sendWs(this.hostWs, {
@@ -923,10 +1186,12 @@ export class DeskManager {
       tags: entry.tags ?? existing?.tags ?? [],
       favorite: entry.favorite ?? existing?.favorite ?? false,
       vpnIp: entry.vpnIp ?? existing?.vpnIp,
+      relayUrl: entry.relayUrl !== undefined ? (entry.relayUrl.trim() || undefined) : existing?.relayUrl,
       lastConnectedAt: entry.lastConnectedAt ?? existing?.lastConnectedAt,
     }
     this.addressBook = [updated, ...this.addressBook.filter(e => normalizeDeskId(e.id) !== clean)]
     this.saveAddressBook()
+    this.emitSnapshot()
     return { success: true, addressBook: [...this.addressBook] }
   }
 
@@ -934,6 +1199,7 @@ export class DeskManager {
     const clean = normalizeDeskId(id)
     this.addressBook = this.addressBook.filter(e => normalizeDeskId(e.id) !== clean)
     this.saveAddressBook()
+    this.emitSnapshot()
     return [...this.addressBook]
   }
 
@@ -942,9 +1208,13 @@ export class DeskManager {
   }
 
   shutdown(): void {
+    this.clearIncomingRequestTimer()
     this.disconnectSession('App closed')
     this.stopHosting()
-    this.localRelay.stop()
+    if (this.localRelayStarted) {
+      this.localRelay.stop()
+      this.localRelayStarted = false
+    }
   }
 
   private resetSession(): void {
@@ -969,8 +1239,23 @@ export class DeskManager {
     }
   }
 
+  private finalizeSessionDuration(): void {
+    if (!this.session.startedAt || !this.session.remoteDeskId)
+      return
+    const durationSeconds = Math.max(1, Math.round((Date.now() - this.session.startedAt) / 1000))
+    const entry = this.recentSessions.find(r => r.id === this.session.remoteDeskId)
+    if (!entry)
+      return
+    entry.durationSeconds = durationSeconds
+    this.saveRecentSessions()
+  }
+
   private recordRecent(entry: DeskRecentSession): void {
     this.recentSessions = [entry, ...this.recentSessions.filter(r => r.id !== entry.id)].slice(0, 12)
+    this.saveRecentSessions()
+  }
+
+  private saveRecentSessions(): void {
     try {
       fs.mkdirSync(this.dataDir, { recursive: true })
       fs.writeFileSync(this.recentSessionsPath(), `${JSON.stringify(this.recentSessions, null, 2)}\n`, { mode: 0o600 })
