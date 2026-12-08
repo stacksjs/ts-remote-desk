@@ -24,6 +24,18 @@ export const DEFAULT_DESK_PERMISSIONS: DeskPermissions = {
   audio: false,
 }
 
+export interface DeskDisplayInfo {
+  /** 1-based display index accepted by `screencapture -D`. */
+  index: number
+  /** Native OS display identifier (CGDirectDisplayID on macOS). */
+  id: number
+  /** Logical point width used by CoreGraphics input events. */
+  width: number
+  /** Logical point height used by CoreGraphics input events. */
+  height: number
+  isMain: boolean
+}
+
 export interface DeskIncomingRequest {
   requestId: string
   peerId: string
@@ -42,6 +54,7 @@ export interface DeskAddressEntry {
   tags?: string[]
   favorite?: boolean
   vpnIp?: string
+  relayUrl?: string
   lastConnectedAt?: string
   online?: boolean
 }
@@ -123,6 +136,7 @@ export type DeskWireMessage =
   | { type: 'file-data', sessionId: string, transferId: string, filename: string, base64: string }
   | { type: 'file-ack', sessionId: string, transferId: string, ok: boolean, savedPath?: string, error?: string }
   | { type: 'quality', sessionId: string, quality: DeskQuality }
+  | { type: 'display', sessionId: string, display: number }
   | { type: 'disconnect', sessionId?: string, reason?: string }
   | { type: 'ping', ts: number }
   | { type: 'pong', ts: number }

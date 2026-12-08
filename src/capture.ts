@@ -1,8 +1,9 @@
+import type { DeskDisplayInfo, DeskInputEvent, DeskQuality } from './types'
+import { dlopen, FFIType, ptr } from 'bun:ffi'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import process from 'node:process'
-import type { DeskInputEvent, DeskQuality } from './types'
 
 export interface CapturedFrame {
   dataUrl: string
@@ -25,6 +26,176 @@ const QUALITY_SETTINGS: Record<DeskQuality, { format: 'jpg' | 'png', maxWidth: n
   lossless: { format: 'png', maxWidth: 2560 },
 }
 
+const SPECIAL_KEY_CODES: Record<string, number> = {
+  Enter: 36,
+  Return: 36,
+  Tab: 48,
+  Space: 49,
+  ' ': 49,
+  Backspace: 51,
+  Escape: 53,
+  CapsLock: 57,
+  Insert: 114,
+  Home: 115,
+  PageUp: 116,
+  Delete: 117,
+  End: 119,
+  PageDown: 121,
+  ArrowLeft: 123,
+  ArrowRight: 124,
+  ArrowDown: 125,
+  ArrowUp: 126,
+  F1: 122,
+  F2: 120,
+  F3: 99,
+  F4: 118,
+  F5: 96,
+  F6: 97,
+  F7: 98,
+  F8: 100,
+  F9: 101,
+  F10: 109,
+  F11: 103,
+  F12: 111,
+}
+
+interface NativeMacSymbols {
+  CGMainDisplayID: () => number
+  CGDisplayPixelsWide: (display: number) => number | bigint
+  CGDisplayPixelsHigh: (display: number) => number | bigint
+  CGGetActiveDisplayList: (maxDisplays: number, activeDisplays: ReturnType<typeof ptr>, displayCount: ReturnType<typeof ptr>) => number
+  CGPreflightScreenCaptureAccess: () => boolean
+  AXIsProcessTrusted: () => boolean
+}
+
+let cachedNative: NativeMacSymbols | null | undefined
+
+function loadNativeMacSymbols(): NativeMacSymbols | null {
+  if (cachedNative !== undefined)
+    return cachedNative
+  if (process.platform !== 'darwin') {
+    cachedNative = null
+    return null
+  }
+  try {
+    const cg = dlopen('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics', {
+      CGMainDisplayID: { args: [], returns: FFIType.u32 },
+      CGDisplayPixelsWide: { args: [FFIType.u32], returns: FFIType.u64 },
+      CGDisplayPixelsHigh: { args: [FFIType.u32], returns: FFIType.u64 },
+      CGGetActiveDisplayList: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+      CGPreflightScreenCaptureAccess: { args: [], returns: FFIType.bool },
+    })
+    const as = dlopen('/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices', {
+      AXIsProcessTrusted: { args: [], returns: FFIType.bool },
+    })
+    cachedNative = {
+      CGMainDisplayID: () => cg.symbols.CGMainDisplayID(),
+      CGDisplayPixelsWide: (id: number) => cg.symbols.CGDisplayPixelsWide(id),
+      CGDisplayPixelsHigh: (id: number) => cg.symbols.CGDisplayPixelsHigh(id),
+      CGGetActiveDisplayList: (max, list, count) => cg.symbols.CGGetActiveDisplayList(max, list, count),
+      CGPreflightScreenCaptureAccess: () => Boolean(cg.symbols.CGPreflightScreenCaptureAccess()),
+      AXIsProcessTrusted: () => Boolean(as.symbols.AXIsProcessTrusted()),
+    }
+    return cachedNative
+  }
+  catch {
+    cachedNative = null
+    return null
+  }
+}
+
+/**
+ * Parse pixel dimensions directly from PNG or JPEG headers so capture never
+ * needs an extra `sips -g` subprocess on every frame.
+ */
+export function parseImageDimensions(bytes: Uint8Array): { width: number, height: number } | null {
+  // PNG: 8-byte signature + IHDR chunk (width @ 16..19, height @ 20..23)
+  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const width = view.getUint32(16, false)
+    const height = view.getUint32(20, false)
+    if (width > 0 && height > 0)
+      return { width, height }
+  }
+
+  // JPEG: SOI (FF D8) followed by SOF0/SOF1/SOF2 markers (FF C0..C3)
+  if (bytes.length >= 4 && bytes[0] === 0xFF && bytes[1] === 0xD8) {
+    let offset = 2
+    while (offset + 9 < bytes.length) {
+      if (bytes[offset] !== 0xFF) {
+        offset += 1
+        continue
+      }
+      const marker = bytes[offset + 1]!
+      if (marker === 0xD9 || marker === 0xDA)
+        break
+      const length = (bytes[offset + 2]! << 8) | bytes[offset + 3]!
+      if (length < 2)
+        break
+      if (marker === 0xC0 || marker === 0xC1 || marker === 0xC2 || marker === 0xC3) {
+        const height = (bytes[offset + 5]! << 8) | bytes[offset + 6]!
+        const width = (bytes[offset + 7]! << 8) | bytes[offset + 8]!
+        if (width > 0 && height > 0)
+          return { width, height }
+        break
+      }
+      offset += 2 + length
+    }
+  }
+
+  return null
+}
+
+/** Enumerate active macOS displays with logical point dimensions via CoreGraphics FFI. */
+export function listDisplays(): DeskDisplayInfo[] {
+  const native = loadNativeMacSymbols()
+  if (!native)
+    return []
+  try {
+    const mainId = native.CGMainDisplayID()
+    const ids = new Uint32Array(16)
+    const countBuf = new Uint32Array(1)
+    const err = native.CGGetActiveDisplayList(16, ptr(ids), ptr(countBuf))
+    const count = err === 0 ? Math.min(16, countBuf[0] ?? 0) : 0
+    if (count === 0) {
+      return [{
+        index: 1,
+        id: mainId,
+        width: Math.max(1, Number(native.CGDisplayPixelsWide(mainId)) || 1440),
+        height: Math.max(1, Number(native.CGDisplayPixelsHigh(mainId)) || 900),
+        isMain: true,
+      }]
+    }
+    const list: DeskDisplayInfo[] = []
+    for (let i = 0; i < count; i++) {
+      const id = ids[i]!
+      list.push({
+        index: i + 1,
+        id,
+        width: Math.max(1, Number(native.CGDisplayPixelsWide(id)) || 1440),
+        height: Math.max(1, Number(native.CGDisplayPixelsHigh(id)) || 900),
+        isMain: id === mainId,
+      })
+    }
+    return list
+  }
+  catch {
+    return []
+  }
+}
+
+/**
+ * Resolve the logical point dimensions of the target display (`1`-based index)
+ * so CoreGraphics mouse injection maps accurately regardless of stream quality.
+ */
+export function getLogicalDisplaySize(displayIndex = 1): { width: number, height: number } {
+  const displays = listDisplays()
+  const chosen = displays.find(d => d.index === displayIndex) ?? displays.find(d => d.isMain) ?? displays[0]
+  if (chosen)
+    return { width: chosen.width, height: chosen.height }
+  return { width: 1440, height: 900 }
+}
+
 async function runAsync(cmd: string[], captureStdout = false): Promise<{ exitCode: number, stdout: string }> {
   const proc = Bun.spawn(cmd, {
     stdout: captureStdout ? 'pipe' : 'ignore',
@@ -36,12 +207,11 @@ async function runAsync(cmd: string[], captureStdout = false): Promise<{ exitCod
 }
 
 /**
- * Capture the primary display on macOS into a base64 data URL.
+ * Capture a display on macOS into a base64 data URL.
  *
- * Uses `screencapture -x` (silent, no shutter sound) and `sips` for optional
- * downscaling according to the requested quality tier, cleaning up its temp
- * file immediately. Runs asynchronously so WebSocket signaling and UI polling
- * never stall while a frame is being encoded.
+ * Uses `screencapture -x` (silent, no shutter sound) and resizes with `sips`
+ * only when the captured frame exceeds the tier's `maxWidth`. Dimensions are
+ * read directly from PNG/JPEG headers to avoid spawning a second `sips` call.
  */
 export async function captureDisplayFrame(options: {
   quality?: DeskQuality
@@ -65,17 +235,18 @@ export async function captureDisplayFrame(options: {
     if (cap.exitCode !== 0 || !fs.existsSync(file))
       return null
 
-    // Resize to keep frame size responsive over WAN / VPN links.
-    if (spec.maxWidth > 0) {
+    let bytes = await Bun.file(file).bytes()
+    let dims = parseImageDimensions(bytes)
+
+    // Only invoke `sips` when downscaling is actually needed.
+    if (spec.maxWidth > 0 && (!dims || dims.width > spec.maxWidth)) {
       await runAsync(['sips', '--resampleWidth', String(spec.maxWidth), file])
+      bytes = await Bun.file(file).bytes()
+      dims = parseImageDimensions(bytes)
     }
 
-    const dimProbe = await runAsync(['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', file], true)
-    const dimText = dimProbe.stdout
-    const width = Number(dimText.match(/pixelWidth:\s*(\d+)/)?.[1] ?? 1280)
-    const height = Number(dimText.match(/pixelHeight:\s*(\d+)/)?.[1] ?? 720)
-
-    const bytes = await Bun.file(file).bytes()
+    const width = dims?.width ?? 1280
+    const height = dims?.height ?? 720
     const mime = spec.format === 'png' ? 'image/png' : 'image/jpeg'
     return {
       dataUrl: `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`,
@@ -97,16 +268,29 @@ let cachedPerms: { at: number, value: MacOSDeskPermissions } | null = null
 
 /**
  * Probe macOS Screen Recording and Accessibility authorization without raising
- * blocking modal dialogs. Cached briefly so frequent UI status polls stay
- * snappy.
+ * blocking modal dialogs or spawning `osascript` (uses CoreGraphics/ApplicationServices FFI).
  */
 export function checkMacOSPermissions(forceRefresh = false): MacOSDeskPermissions {
   if (process.platform !== 'darwin')
     return { supported: false, screenRecording: false, accessibility: false }
 
   const now = Date.now()
-  if (!forceRefresh && cachedPerms && now - cachedPerms.at < 10_000)
+  if (!forceRefresh && cachedPerms && now - cachedPerms.at < 5_000)
     return cachedPerms.value
+
+  const native = loadNativeMacSymbols()
+  if (native) {
+    try {
+      const value: MacOSDeskPermissions = {
+        supported: true,
+        screenRecording: native.CGPreflightScreenCaptureAccess(),
+        accessibility: native.AXIsProcessTrusted(),
+      }
+      cachedPerms = { at: now, value }
+      return value
+    }
+    catch {}
+  }
 
   const script = `
 ObjC.import('CoreGraphics');
@@ -130,17 +314,14 @@ JSON.stringify({ screenRecording: sr, accessibility: ax });
       return value
     }
   }
-  catch {
-    // Fall through to conservative false values.
-  }
+  catch {}
+
   const fallback: MacOSDeskPermissions = { supported: true, screenRecording: false, accessibility: false }
   cachedPerms = { at: now, value: fallback }
   return fallback
 }
 
-/**
- * Open the relevant macOS Privacy & Security System Settings pane.
- */
+/** Open the relevant macOS Privacy & Security System Settings pane. */
 export function openPermissionSettings(kind: 'screen-recording' | 'accessibility'): boolean {
   if (process.platform !== 'darwin')
     return false
@@ -149,6 +330,45 @@ export function openPermissionSettings(kind: 'screen-recording' | 'accessibility
     : 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
   const res = Bun.spawnSync(['open', anchor], { stdout: 'ignore', stderr: 'ignore' })
   return res.exitCode === 0
+}
+
+// Track held mouse button so drag operations emit kCGEvent*MouseDragged instead
+// of plain kCGEventMouseMoved, and coalesce rapid mouse-move events so we never
+// spawn unbounded concurrent `osascript` subprocesses.
+let heldMouseButton: 'left' | 'right' | 'middle' | null = null
+let moveInFlight = false
+let queuedMove: { x: number, y: number, screenSize: { width: number, height: number } } | null = null
+
+export function resetInputState(): void {
+  heldMouseButton = null
+  queuedMove = null
+}
+
+async function postMoveJxa(x: number, y: number, screenSize: { width: number, height: number }): Promise<boolean> {
+  const clamp01 = (v: number): number => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0))
+  const px = Math.round(clamp01(x) * Math.max(1, screenSize.width))
+  const py = Math.round(clamp01(y) * Math.max(1, screenSize.height))
+  const drag = heldMouseButton === 'right'
+    ? { ev: 'kCGEventRightMouseDragged', btn: 'kCGMouseButtonRight' }
+    : heldMouseButton === 'middle'
+      ? { ev: 'kCGEventOtherMouseDragged', btn: 'kCGMouseButtonCenter' }
+      : heldMouseButton === 'left'
+        ? { ev: 'kCGEventLeftMouseDragged', btn: 'kCGMouseButtonLeft' }
+        : { ev: 'kCGEventMouseMoved', btn: 'kCGMouseButtonLeft' }
+
+  const jxa = `
+ObjC.import('CoreGraphics');
+var pt = $.CGPointMake(${px}, ${py});
+var ev = $.CGEventCreateMouseEvent($(), $.${drag.ev}, pt, $.${drag.btn});
+$.CGEventPost($.kCGHIDEventTap, ev);
+`
+  try {
+    const res = await runAsync(['osascript', '-l', 'JavaScript', '-e', jxa])
+    return res.exitCode === 0
+  }
+  catch {
+    return false
+  }
 }
 
 /**
@@ -164,20 +384,37 @@ export async function injectInputEvent(
   if (process.platform !== 'darwin')
     return false
 
+  if (event.kind === 'mouse-move') {
+    if (moveInFlight) {
+      queuedMove = { x: event.x, y: event.y, screenSize }
+      return true
+    }
+    moveInFlight = true
+    try {
+      let ok = await postMoveJxa(event.x, event.y, screenSize)
+      while (queuedMove) {
+        const next = queuedMove
+        queuedMove = null
+        ok = await postMoveJxa(next.x, next.y, next.screenSize)
+      }
+      return ok
+    }
+    finally {
+      moveInFlight = false
+    }
+  }
+
   const clamp01 = (v: number): number => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0))
   const px = Math.round(clamp01('x' in event ? event.x : 0) * Math.max(1, screenSize.width))
   const py = Math.round(clamp01('y' in event ? event.y : 0) * Math.max(1, screenSize.height))
 
   let jxa = ''
-  if (event.kind === 'mouse-move') {
-    jxa = `
-ObjC.import('CoreGraphics');
-var pt = $.CGPointMake(${px}, ${py});
-var ev = $.CGEventCreateMouseEvent($(), $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);
-$.CGEventPost($.kCGHIDEventTap, ev);
-`
-  }
-  else if (event.kind === 'mouse-click' || event.kind === 'mouse-dblclick' || event.kind === 'mouse-down' || event.kind === 'mouse-up') {
+  if (event.kind === 'mouse-click' || event.kind === 'mouse-dblclick' || event.kind === 'mouse-down' || event.kind === 'mouse-up') {
+    if (event.kind === 'mouse-down')
+      heldMouseButton = event.button
+    else if (event.kind === 'mouse-up' || event.kind === 'mouse-click' || event.kind === 'mouse-dblclick')
+      heldMouseButton = null
+
     const btn = event.button === 'right'
       ? { down: 'kCGEventRightMouseDown', up: 'kCGEventRightMouseUp', code: 'kCGMouseButtonRight' }
       : event.button === 'middle'
@@ -197,9 +434,10 @@ for (var c = 1; c <= ${clicks}; c++) {
   }
   else if (event.kind === 'scroll') {
     const dy = Math.max(-20, Math.min(20, Math.round(-event.dy / 20)))
+    const dx = Math.max(-20, Math.min(20, Math.round(-event.dx / 20)))
     jxa = `
 ObjC.import('CoreGraphics');
-var ev = $.CGEventCreateScrollWheelEvent($(), $.kCGScrollEventUnitLine, 1, ${dy});
+var ev = $.CGEventCreateScrollWheelEvent($(), $.kCGScrollEventUnitLine, 2, ${dy}, ${dx});
 $.CGEventPost($.kCGHIDEventTap, ev);
 `
   }
@@ -211,27 +449,18 @@ se.keystroke(${safe});
 `
   }
   else if (event.kind === 'key' && event.key) {
-    const specialCodes: Record<string, number> = {
-      Enter: 36,
-      Return: 36,
-      Tab: 48,
-      Space: 49,
-      ' ': 49,
-      Backspace: 51,
-      Escape: 53,
-      ArrowLeft: 123,
-      ArrowRight: 124,
-      ArrowDown: 125,
-      ArrowUp: 126,
-      Delete: 117,
-    }
+    // System Events `keyCode`/`keystroke` emits a full press; ignore `up` so
+    // viewers that emit both `down` and `up` never double-type characters.
+    if (event.action === 'up')
+      return true
+
     const mods: string[] = []
     if (event.modifiers?.meta) mods.push('command down')
     if (event.modifiers?.ctrl) mods.push('control down')
     if (event.modifiers?.alt) mods.push('option down')
     if (event.modifiers?.shift) mods.push('shift down')
     const usingClause = mods.length > 0 ? `{ using: [${mods.map(m => JSON.stringify(m)).join(', ')}] }` : ''
-    const keyCode = specialCodes[event.key]
+    const keyCode = SPECIAL_KEY_CODES[event.key]
     if (keyCode !== undefined) {
       jxa = `var se = Application('System Events'); se.keyCode(${keyCode}${usingClause ? `, ${usingClause}` : ''});`
     }
