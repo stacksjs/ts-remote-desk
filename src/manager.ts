@@ -14,19 +14,24 @@ import process from 'node:process'
 import type {
   DeskAccessMode,
   DeskAddressEntry,
+  DeskAnnotationStroke,
   DeskDisplayInfo,
   DeskFrame,
   DeskIncomingRequest,
   DeskInputEvent,
+  DeskPeerCursor,
   DeskPermissions,
   DeskQuality,
+  DeskRoomSnapshot,
   DeskSessionState,
   DeskWireMessage,
+  PrivacyShieldConfig,
 } from './types'
+import type { DisplayBounds } from './capture'
 import {
   captureDisplayFrame,
   checkMacOSPermissions,
-  getLogicalDisplaySize,
+  getLogicalDisplayBounds,
   injectInputEvent,
   listDisplays,
   openPermissionSettings,
@@ -44,9 +49,10 @@ import {
   verifyPin,
 } from './identity'
 import { DeskRelay } from './relay'
-import { DEFAULT_DESK_PERMISSIONS } from './types'
+import { DEFAULT_DESK_PERMISSIONS, DEFAULT_PRIVACY_SHIELD_APPS } from './types'
 
-export const DEFAULT_CLOUD_RELAY_URL = 'wss://relay.desk.localtunnel.dev/desk/ws'
+export const DEFAULT_CLOUD_RELAY_URL = 'wss://relay.near.stacksjs.com/desk/ws'
+export const LEGACY_CLOUD_RELAY_URL = 'wss://relay.desk.localtunnel.dev/desk/ws'
 
 export interface DeskManagerOptions {
   /** Directory for desk-config.json, address-book.json, and recent sessions. */
@@ -72,6 +78,8 @@ export interface DeskManagerOptions {
 export type DeskManagerEvent =
   | { type: 'snapshot', snapshot: DeskStateSnapshot }
   | { type: 'frame', frame: DeskFrame, snapshot: DeskStateSnapshot }
+  | { type: 'rtc-signal', signal: Extract<DeskWireMessage, { type: 'rtc-offer' | 'rtc-answer' | 'rtc-ice' }> }
+  | { type: 'control-swap', targetPeerId: string, sessionId?: string, roomId?: string }
 
 function defaultSupportDir(): string {
   const override = process.env.REMOTE_DESK_DATA_DIR || process.env.BUDDYVPN_SUPPORT_DIR
@@ -90,6 +98,7 @@ export interface DeskConfig {
   unattendedPinHash: string | null
   defaultPermissions: DeskPermissions
   quality: DeskQuality
+  privacyShield: PrivacyShieldConfig
 }
 
 export interface DeskRecentSession {
@@ -130,8 +139,14 @@ export interface DeskStateSnapshot {
   hasUnattendedPin: boolean
   defaultPermissions: DeskPermissions
   quality: DeskQuality
+  privacyShield: PrivacyShieldConfig
   activeDisplay: number
   displays: DeskDisplayInfo[]
+  remoteDisplays: DeskDisplayInfo[]
+  remoteActiveDisplay: number
+  peerCursors: DeskPeerCursor[]
+  annotations: DeskAnnotationStroke[]
+  activeRoom: DeskRoomSnapshot | null
   systemPermissions: ReturnType<typeof checkMacOSPermissions>
   incomingRequest: DeskIncomingRequest | null
   session: DeskSessionInfo
@@ -159,6 +174,7 @@ export class DeskManager {
   private localRelayStarted = false
   private hostWs: WebSocket | null = null
   private viewerWs: WebSocket | null = null
+  private roomWs: WebSocket | null = null
   private hosting = false
   private wantHost = false
   private hostReconnectAttempt = 0
@@ -171,8 +187,16 @@ export class DeskManager {
   private hostSessionId: string | null = null
   private hostSessionPermissions: DeskPermissions = { ...DEFAULT_DESK_PERMISSIONS }
   private hostFrameSeq = 0
+  private lastHostFrameHash = ''
+  private lastHostFrameSentAt = 0
   private activeDisplay = 1
-  private hostScreenSize = getLogicalDisplaySize(1)
+  private hostScreenSize: DisplayBounds = getLogicalDisplayBounds(1)
+  private remoteDisplays: DeskDisplayInfo[] = []
+  private remoteActiveDisplay = 1
+  private readonly peerCursors = new Map<string, DeskPeerCursor>()
+  private annotations: DeskAnnotationStroke[] = []
+  private activeRoom: DeskRoomSnapshot | null = null
+  private readonly presenceResolvers = new Set<(online: Record<string, { online: boolean, name?: string, os?: string }>) => void>()
   private incomingRequest: DeskIncomingRequest | null = null
   private latestFrame: DeskFrame | null = null
   private frameTimes: number[] = []
@@ -287,7 +311,96 @@ export class DeskManager {
     }
   }
 
+  private emitRtcSignal(signal: Extract<DeskWireMessage, { type: 'rtc-offer' | 'rtc-answer' | 'rtc-ice' }>): void {
+    if (this.listeners.size === 0)
+      return
+    for (const listener of this.listeners) {
+      try {
+        listener({ type: 'rtc-signal', signal })
+      }
+      catch {}
+    }
+  }
+
+  private emitControlSwap(targetPeerId: string, sessionId?: string, roomId?: string): void {
+    if (this.listeners.size === 0)
+      return
+    for (const listener of this.listeners) {
+      try {
+        listener({ type: 'control-swap', targetPeerId, sessionId, roomId })
+      }
+      catch {}
+    }
+  }
+
+  private pruneRealtimeOverlays(): void {
+    const now = Date.now()
+    for (const [peerId, cursor] of this.peerCursors.entries()) {
+      if (!cursor.visible || now - cursor.updatedAt > 8000)
+        this.peerCursors.delete(peerId)
+    }
+    this.annotations = this.annotations.filter((stroke) => {
+      const ttl = stroke.ttlMs ?? (stroke.tool === 'laser' ? 3500 : 12_000)
+      return now - stroke.createdAt <= ttl
+    })
+  }
+
+  private applyIncomingCursor(cursor: DeskPeerCursor): void {
+    if (!cursor || typeof cursor.peerId !== 'string')
+      return
+    if (!cursor.visible) {
+      this.peerCursors.delete(cursor.peerId)
+    }
+    else {
+      this.peerCursors.set(cursor.peerId, {
+        ...cursor,
+        updatedAt: Date.now(),
+      })
+    }
+    this.emitSnapshot()
+  }
+
+  private applyIncomingAnnotation(stroke: DeskAnnotationStroke): void {
+    if (!stroke || typeof stroke.tool !== 'string')
+      return
+    if (stroke.tool === 'clear') {
+      this.annotations = stroke.peerId ? this.annotations.filter(s => s.peerId !== stroke.peerId) : []
+    }
+    else {
+      this.annotations.push({
+        ...stroke,
+        id: stroke.id || randomUUID(),
+        createdAt: stroke.createdAt || Date.now(),
+      })
+      if (this.annotations.length > 120)
+        this.annotations = this.annotations.slice(-120)
+    }
+    this.pruneRealtimeOverlays()
+    this.emitSnapshot()
+  }
+
+  private applyPresenceStatus(online: Record<string, { online: boolean, name?: string, os?: string }>): void {
+    let changed = false
+    for (const entry of this.addressBook) {
+      const clean = normalizeDeskId(entry.id)
+      if (online[clean]) {
+        const nextOnline = Boolean(online[clean]!.online)
+        if (entry.online !== nextOnline) {
+          entry.online = nextOnline
+          changed = true
+        }
+      }
+    }
+    for (const resolve of Array.from(this.presenceResolvers)) {
+      this.presenceResolvers.delete(resolve)
+      resolve(online)
+    }
+    if (changed)
+      this.emitSnapshot()
+  }
+
   snapshot(): DeskStateSnapshot {
+    this.pruneRealtimeOverlays()
     return {
       deskId: this.config.deskId,
       formattedDeskId: formatDeskId(this.config.deskId),
@@ -300,8 +413,19 @@ export class DeskManager {
       hasUnattendedPin: Boolean(this.config.unattendedPinHash),
       defaultPermissions: { ...this.config.defaultPermissions },
       quality: this.config.quality,
+      privacyShield: {
+        enabled: this.config.privacyShield.enabled,
+        excludedApps: [...this.config.privacyShield.excludedApps],
+      },
       activeDisplay: this.activeDisplay,
       displays: listDisplays(),
+      remoteDisplays: [...this.remoteDisplays],
+      remoteActiveDisplay: this.remoteActiveDisplay,
+      peerCursors: Array.from(this.peerCursors.values()),
+      annotations: [...this.annotations],
+      activeRoom: this.activeRoom
+        ? { ...this.activeRoom, participants: [...this.activeRoom.participants] }
+        : null,
       systemPermissions: checkMacOSPermissions(),
       incomingRequest: this.incomingRequest,
       session: { ...this.session, permissions: { ...this.session.permissions } },
@@ -321,6 +445,7 @@ export class DeskManager {
     accessMode: DeskAccessMode
     quality: DeskQuality
     defaultPermissions: Partial<DeskPermissions>
+    privacyShield: Partial<PrivacyShieldConfig>
   }>): DeskStateSnapshot {
     const prevRelay = this.config.relayUrl
     const prevMode = this.config.accessMode
@@ -345,6 +470,17 @@ export class DeskManager {
         ...(typeof patch.defaultPermissions.audio === 'boolean' ? { audio: patch.defaultPermissions.audio } : {}),
       }
     }
+    if (patch.privacyShield && typeof patch.privacyShield === 'object') {
+      this.config.privacyShield = {
+        enabled: typeof patch.privacyShield.enabled === 'boolean'
+          ? patch.privacyShield.enabled
+          : this.config.privacyShield.enabled,
+        excludedApps: Array.isArray(patch.privacyShield.excludedApps)
+          ? patch.privacyShield.excludedApps.map(a => String(a).trim()).filter(Boolean).slice(0, 64)
+          : this.config.privacyShield.excludedApps,
+      }
+      this.lastHostFrameHash = ''
+    }
     this.saveConfig()
     if (this.hosting && (this.config.relayUrl !== prevRelay || this.config.accessMode !== prevMode))
       void this.startHosting()
@@ -354,15 +490,28 @@ export class DeskManager {
     return this.snapshot()
   }
 
+  setPrivacyShield(patch: Partial<PrivacyShieldConfig>): DeskStateSnapshot {
+    return this.updateConfig({ privacyShield: patch })
+  }
+
   setDisplay(displayIndex: number): DeskStateSnapshot {
     const normalized = Math.max(1, Math.floor(Number.isFinite(displayIndex) ? displayIndex : 1))
     this.activeDisplay = normalized
-    this.hostScreenSize = getLogicalDisplaySize(this.activeDisplay)
+    this.hostScreenSize = getLogicalDisplayBounds(this.activeDisplay)
+    this.lastHostFrameHash = ''
     if (this.viewerWs && this.session.sessionId) {
       this.sendWs(this.viewerWs, {
         type: 'display',
         sessionId: this.session.sessionId,
         display: normalized,
+      })
+    }
+    if (this.hostWs && this.hostSessionId) {
+      this.sendWs(this.hostWs, {
+        type: 'displays-info',
+        sessionId: this.hostSessionId,
+        displays: listDisplays(),
+        activeDisplay: this.activeDisplay,
       })
     }
     this.emitSnapshot()
@@ -468,11 +617,44 @@ export class DeskManager {
         }
 
         if (msg.type === 'display' && this.hostSessionId === msg.sessionId) {
-          const maxDisplay = Math.max(1, listDisplays().length)
+          const displays = listDisplays()
+          const maxDisplay = Math.max(1, displays.length)
           const next = Math.max(1, Math.min(maxDisplay, Math.floor(Number.isFinite(msg.display) ? msg.display : 1)))
           this.activeDisplay = next
-          this.hostScreenSize = getLogicalDisplaySize(this.activeDisplay)
+          this.hostScreenSize = getLogicalDisplayBounds(this.activeDisplay)
+          this.lastHostFrameHash = ''
+          this.sendWs(ws, {
+            type: 'displays-info',
+            sessionId: this.hostSessionId,
+            displays,
+            activeDisplay: this.activeDisplay,
+          })
           this.emitSnapshot()
+          return
+        }
+
+        if (msg.type === 'presence-status') {
+          this.applyPresenceStatus(msg.online)
+          return
+        }
+
+        if (msg.type === 'cursor-presence') {
+          this.applyIncomingCursor(msg.cursor)
+          return
+        }
+
+        if (msg.type === 'annotation') {
+          this.applyIncomingAnnotation(msg.stroke)
+          return
+        }
+
+        if (msg.type === 'control-swap') {
+          this.emitControlSwap(msg.targetPeerId, msg.sessionId, msg.roomId)
+          return
+        }
+
+        if (msg.type === 'rtc-offer' || msg.type === 'rtc-answer' || msg.type === 'rtc-ice') {
+          this.emitRtcSignal(msg)
           return
         }
 
@@ -751,32 +933,51 @@ export class DeskManager {
       }
     }
 
-    this.hostScreenSize = getLogicalDisplaySize(this.activeDisplay)
+    this.hostScreenSize = getLogicalDisplayBounds(this.activeDisplay)
+    this.lastHostFrameHash = ''
+    this.lastHostFrameSentAt = 0
+    this.sendWs(this.hostWs, {
+      type: 'displays-info',
+      sessionId: requestId,
+      displays: listDisplays(),
+      activeDisplay: this.activeDisplay,
+    })
     this.startHostStream()
     this.emitSnapshot()
   }
 
   private startHostStream(): void {
     this.stopHostStreamTimerOnly()
-    const intervalMs = this.config.quality === 'low' ? 400 : this.config.quality === 'high' ? 180 : 250
+    const intervalMs = this.config.quality === 'low' ? 400 : this.config.quality === 'high' ? 140 : this.config.quality === 'lossless' ? 220 : 200
 
     const captureOnce = async () => {
       if (!this.hostWs || !this.hostSessionId || this.captureInFlight)
+        return
+      // Congestion backpressure: skip capture tick if outbound WS queue exceeds 2 MiB
+      const buffered = Number((this.hostWs as unknown as { bufferedAmount?: number }).bufferedAmount ?? 0)
+      if (buffered > 2 * 1024 * 1024)
         return
       this.captureInFlight = true
       try {
         const frame = await captureDisplayFrame({
           quality: this.config.quality,
           display: this.activeDisplay,
+          privacyShield: this.config.privacyShield,
         })
         if (!frame || !this.hostWs || !this.hostSessionId)
           return
+        const now = Date.now()
+        // Frame deduplication: skip identical screens for up to 3s to save bandwidth & CPU
+        if (frame.hash && frame.hash === this.lastHostFrameHash && now - this.lastHostFrameSentAt < 3000)
+          return
+        this.lastHostFrameHash = frame.hash
+        this.lastHostFrameSentAt = now
         this.hostFrameSeq += 1
         this.sendWs(this.hostWs, {
           type: 'frame',
           sessionId: this.hostSessionId,
           seq: this.hostFrameSeq,
-          timestamp: Date.now(),
+          timestamp: now,
           width: frame.width,
           height: frame.height,
           mime: frame.mime,
@@ -949,6 +1150,38 @@ export class DeskManager {
         if (msg.type === 'clipboard' && msg.sessionId === this.session.sessionId) {
           if (this.session.permissions.clipboard && typeof msg.text === 'string')
             writeSystemClipboard(msg.text)
+          return
+        }
+
+        if (msg.type === 'displays-info' && msg.sessionId === this.session.sessionId) {
+          this.remoteDisplays = Array.isArray(msg.displays) ? msg.displays : []
+          this.remoteActiveDisplay = msg.activeDisplay || 1
+          this.emitSnapshot()
+          return
+        }
+
+        if (msg.type === 'presence-status') {
+          this.applyPresenceStatus(msg.online)
+          return
+        }
+
+        if (msg.type === 'cursor-presence') {
+          this.applyIncomingCursor(msg.cursor)
+          return
+        }
+
+        if (msg.type === 'annotation') {
+          this.applyIncomingAnnotation(msg.stroke)
+          return
+        }
+
+        if (msg.type === 'control-swap') {
+          this.emitControlSwap(msg.targetPeerId, msg.sessionId, msg.roomId)
+          return
+        }
+
+        if (msg.type === 'rtc-offer' || msg.type === 'rtc-answer' || msg.type === 'rtc-ice') {
+          this.emitRtcSignal(msg)
           return
         }
 
@@ -1203,12 +1436,270 @@ export class DeskManager {
     return [...this.addressBook]
   }
 
+  private activeRealtimeSocket(): { ws: WebSocket, sessionId?: string, roomId?: string } | null {
+    if (this.roomWs && this.roomWs.readyState === WebSocket.OPEN && this.activeRoom)
+      return { ws: this.roomWs, roomId: this.activeRoom.roomId }
+    if (this.viewerWs && this.viewerWs.readyState === WebSocket.OPEN && this.session.sessionId)
+      return { ws: this.viewerWs, sessionId: this.session.sessionId }
+    if (this.hostWs && this.hostWs.readyState === WebSocket.OPEN && this.hostSessionId)
+      return { ws: this.hostWs, sessionId: this.hostSessionId }
+    return null
+  }
+
+  sendCursorPresence(input: { x: number, y: number, visible?: boolean, color?: string }): boolean {
+    const target = this.activeRealtimeSocket()
+    if (!target)
+      return false
+    const cursor: DeskPeerCursor = {
+      peerId: this.config.deskId,
+      peerName: this.config.alias,
+      color: input.color || '#2dd4bf',
+      x: Math.max(0, Math.min(1, Number.isFinite(input.x) ? input.x : 0)),
+      y: Math.max(0, Math.min(1, Number.isFinite(input.y) ? input.y : 0)),
+      visible: input.visible !== false,
+      updatedAt: Date.now(),
+    }
+    this.sendWs(target.ws, {
+      type: 'cursor-presence',
+      ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+      ...(target.roomId ? { roomId: target.roomId } : {}),
+      cursor,
+    })
+    return true
+  }
+
+  sendAnnotation(input: {
+    tool: 'pen' | 'laser' | 'clear'
+    points?: Array<{ x: number, y: number }>
+    color?: string
+    ttlMs?: number
+  }): DeskAnnotationStroke | null {
+    const target = this.activeRealtimeSocket()
+    const stroke: DeskAnnotationStroke = {
+      id: randomUUID(),
+      peerId: this.config.deskId,
+      peerName: this.config.alias,
+      color: input.color || '#2dd4bf',
+      tool: input.tool,
+      points: Array.isArray(input.points) ? input.points.slice(0, 256) : [],
+      ttlMs: input.ttlMs,
+      createdAt: Date.now(),
+    }
+    this.applyIncomingAnnotation(stroke)
+    if (!target)
+      return stroke
+    this.sendWs(target.ws, {
+      type: 'annotation',
+      ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+      ...(target.roomId ? { roomId: target.roomId } : {}),
+      stroke,
+    })
+    return stroke
+  }
+
+  clearAnnotations(): boolean {
+    this.sendAnnotation({ tool: 'clear' })
+    return true
+  }
+
+  swapControl(targetPeerId: string): boolean {
+    const target = this.activeRealtimeSocket()
+    if (!target || !targetPeerId.trim())
+      return false
+    this.sendWs(target.ws, {
+      type: 'control-swap',
+      ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+      ...(target.roomId ? { roomId: target.roomId } : {}),
+      targetPeerId: targetPeerId.trim(),
+    })
+    return true
+  }
+
+  sendRtcSignal(msg: Extract<DeskWireMessage, { type: 'rtc-offer' | 'rtc-answer' | 'rtc-ice' }>): boolean {
+    const target = this.activeRealtimeSocket()
+    if (!target)
+      return false
+    this.sendWs(target.ws, {
+      ...msg,
+      ...(target.sessionId && !msg.sessionId ? { sessionId: target.sessionId } : {}),
+      ...(target.roomId && !msg.roomId ? { roomId: target.roomId } : {}),
+    })
+    return true
+  }
+
+  async queryPresence(deskIds?: string[]): Promise<Record<string, { online: boolean, name?: string, os?: string }>> {
+    const ids = (deskIds && deskIds.length > 0 ? deskIds : this.addressBook.map(e => e.id))
+      .map(id => normalizeDeskId(id))
+      .filter(id => isValidDeskId(id))
+      .slice(0, 64)
+    if (ids.length === 0)
+      return {}
+
+    const existingWs = this.hostWs && this.hostWs.readyState === WebSocket.OPEN
+      ? this.hostWs
+      : this.viewerWs && this.viewerWs.readyState === WebSocket.OPEN
+        ? this.viewerWs
+        : null
+
+    if (existingWs) {
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.presenceResolvers.delete(onResult)
+          resolve({})
+        }, 3000)
+        const onResult = (online: Record<string, { online: boolean, name?: string, os?: string }>) => {
+          clearTimeout(timer)
+          resolve(online)
+        }
+        this.presenceResolvers.add(onResult)
+        this.sendWs(existingWs, { type: 'presence-query', deskIds: ids })
+      })
+    }
+
+    const url = this.effectiveRelayUrl()
+    return new Promise((resolve) => {
+      let done = false
+      const ws = new WebSocket(url)
+      const finish = (res: Record<string, { online: boolean, name?: string, os?: string }>) => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        try { ws.close() }
+        catch {}
+        resolve(res)
+      }
+      const timer = setTimeout(() => finish({}), 4000)
+      ws.addEventListener('open', () => {
+        this.sendWs(ws, { type: 'presence-query', deskIds: ids })
+      })
+      ws.addEventListener('message', (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data)) as DeskWireMessage
+          if (parsed.type === 'presence-status') {
+            this.applyPresenceStatus(parsed.online)
+            finish(parsed.online)
+          }
+        }
+        catch {}
+      })
+      ws.addEventListener('error', () => finish({}))
+    })
+  }
+
+  async joinRoom(
+    roomId: string,
+    opts: { role?: 'host' | 'viewer', relayUrl?: string } = {},
+  ): Promise<{ success: boolean, room?: DeskRoomSnapshot, error?: string }> {
+    const cleanRoom = roomId.trim().toLowerCase().replace(/[^a-z0-9-]/g, '')
+    if (cleanRoom.length < 2 || cleanRoom.length > 48)
+      return { success: false, error: 'Room code must be 2–48 letters, digits, or hyphens' }
+    this.leaveRoom()
+    const url = this.effectiveRelayUrl(opts.relayUrl)
+    return new Promise((resolve) => {
+      let settled = false
+      const ws = new WebSocket(url)
+      this.roomWs = ws
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        this.leaveRoom()
+        resolve({ success: false, error: `Could not join room at ${url}` })
+      }, 6000)
+
+      ws.addEventListener('open', () => {
+        this.sendWs(ws, {
+          type: 'room-join',
+          roomId: cleanRoom,
+          peerId: this.config.deskId,
+          name: this.config.alias,
+          os: osLabel(),
+          role: opts.role,
+        })
+      })
+
+      ws.addEventListener('message', (event) => {
+        let msg: DeskWireMessage
+        try {
+          msg = JSON.parse(String(event.data)) as DeskWireMessage
+        }
+        catch {
+          return
+        }
+        if (msg.type === 'room-state') {
+          this.activeRoom = msg.room
+          this.emitSnapshot()
+          if (!settled) {
+            settled = true
+            clearTimeout(timer)
+            resolve({ success: true, room: msg.room })
+          }
+          return
+        }
+        if (msg.type === 'error' && !settled) {
+          settled = true
+          clearTimeout(timer)
+          this.leaveRoom()
+          resolve({ success: false, error: msg.message })
+          return
+        }
+        if (msg.type === 'cursor-presence') {
+          this.applyIncomingCursor(msg.cursor)
+          return
+        }
+        if (msg.type === 'annotation') {
+          this.applyIncomingAnnotation(msg.stroke)
+          return
+        }
+        if (msg.type === 'control-swap') {
+          this.emitControlSwap(msg.targetPeerId, msg.sessionId, msg.roomId)
+          return
+        }
+        if (msg.type === 'rtc-offer' || msg.type === 'rtc-answer' || msg.type === 'rtc-ice') {
+          this.emitRtcSignal(msg)
+        }
+      })
+
+      ws.addEventListener('error', () => {
+        if (!settled) {
+          settled = true
+          clearTimeout(timer)
+          this.leaveRoom()
+          resolve({ success: false, error: `Could not reach relay at ${url}` })
+        }
+      })
+
+      ws.addEventListener('close', () => {
+        if (this.roomWs === ws) {
+          this.roomWs = null
+          this.activeRoom = null
+          this.emitSnapshot()
+        }
+      })
+    })
+  }
+
+  leaveRoom(): DeskStateSnapshot {
+    if (this.roomWs) {
+      if (this.activeRoom)
+        this.sendWs(this.roomWs, { type: 'room-leave', roomId: this.activeRoom.roomId })
+      try { this.roomWs.close() }
+      catch {}
+      this.roomWs = null
+    }
+    this.activeRoom = null
+    this.peerCursors.clear()
+    this.annotations = []
+    this.emitSnapshot()
+    return this.snapshot()
+  }
+
   openPermission(kind: 'screen-recording' | 'accessibility'): boolean {
     return openPermissionSettings(kind)
   }
 
   shutdown(): void {
     this.clearIncomingRequestTimer()
+    this.leaveRoom()
     this.disconnectSession('App closed')
     this.stopHosting()
     if (this.localRelayStarted) {
@@ -1220,6 +1711,10 @@ export class DeskManager {
   private resetSession(): void {
     this.latestFrame = null
     this.frameTimes = []
+    this.remoteDisplays = []
+    this.remoteActiveDisplay = 1
+    this.peerCursors.clear()
+    this.annotations = []
     this.session = {
       sessionId: null,
       state: 'idle',
@@ -1272,6 +1767,10 @@ export class DeskManager {
       unattendedPinHash: null,
       defaultPermissions: { ...DEFAULT_DESK_PERMISSIONS },
       quality: 'balanced',
+      privacyShield: {
+        enabled: true,
+        excludedApps: [...DEFAULT_PRIVACY_SHIELD_APPS],
+      },
     }
     try {
       const parsed = JSON.parse(fs.readFileSync(this.deskConfigPath(), 'utf8')) as Partial<DeskConfig>
@@ -1280,6 +1779,12 @@ export class DeskManager {
         ...parsed,
         deskId: parsed.deskId && isValidDeskId(parsed.deskId) ? normalizeDeskId(parsed.deskId) : fallback.deskId,
         defaultPermissions: { ...DEFAULT_DESK_PERMISSIONS, ...(parsed.defaultPermissions ?? {}) },
+        privacyShield: {
+          enabled: typeof parsed.privacyShield?.enabled === 'boolean' ? parsed.privacyShield.enabled : true,
+          excludedApps: Array.isArray(parsed.privacyShield?.excludedApps)
+            ? parsed.privacyShield.excludedApps.map(a => String(a).trim()).filter(Boolean)
+            : [...DEFAULT_PRIVACY_SHIELD_APPS],
+        },
       }
     }
     catch {
