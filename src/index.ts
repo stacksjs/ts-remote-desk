@@ -1,3 +1,4 @@
+export * from './binary'
 export * from './capture'
 export * from './identity'
 export * from './manager'

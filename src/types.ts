@@ -29,11 +29,72 @@ export interface DeskDisplayInfo {
   index: number
   /** Native OS display identifier (CGDirectDisplayID on macOS). */
   id: number
+  /** Logical point origin X in global display coordinates (0 for main display). */
+  originX?: number
+  /** Logical point origin Y in global display coordinates (0 for main display). */
+  originY?: number
   /** Logical point width used by CoreGraphics input events. */
   width: number
   /** Logical point height used by CoreGraphics input events. */
   height: number
   isMain: boolean
+}
+
+export interface PrivacyShieldConfig {
+  /** Exclude sensitive apps (password managers, messengers, notifications) when sharing. */
+  enabled: boolean
+  /** Application display names or bundle IDs excluded from screen sharing. */
+  excludedApps: string[]
+}
+
+export const DEFAULT_PRIVACY_SHIELD_APPS: string[] = [
+  '1Password',
+  'Messages',
+  'Mail',
+  'Slack',
+  'WhatsApp',
+  'Signal',
+  'Notification Center',
+]
+
+export interface DeskPeerCursor {
+  peerId: string
+  peerName: string
+  color: string
+  x: number
+  y: number
+  visible: boolean
+  updatedAt: number
+}
+
+export interface DeskAnnotationStroke {
+  id: string
+  peerId: string
+  peerName: string
+  color: string
+  tool: 'pen' | 'laser' | 'clear'
+  /** Normalized 0..1 polyline coordinates. */
+  points: Array<{ x: number, y: number }>
+  ttlMs?: number
+  createdAt: number
+}
+
+export interface DeskRoomParticipant {
+  peerId: string
+  name: string
+  os: string
+  color: string
+  role: 'host' | 'driver' | 'viewer'
+  audioMuted?: boolean
+  joinedAt: number
+}
+
+export interface DeskRoomSnapshot {
+  roomId: string
+  hostPeerId: string
+  driverPeerId: string
+  participants: DeskRoomParticipant[]
+  createdAt: number
 }
 
 export interface DeskIncomingRequest {
@@ -137,6 +198,18 @@ export type DeskWireMessage =
   | { type: 'file-ack', sessionId: string, transferId: string, ok: boolean, savedPath?: string, error?: string }
   | { type: 'quality', sessionId: string, quality: DeskQuality }
   | { type: 'display', sessionId: string, display: number }
+  | { type: 'displays-info', sessionId: string, displays: DeskDisplayInfo[], activeDisplay: number }
+  | { type: 'presence-query', deskIds: string[] }
+  | { type: 'presence-status', online: Record<string, { online: boolean, name?: string, os?: string }> }
+  | { type: 'room-join', roomId: string, peerId: string, name: string, os: string, role?: 'host' | 'viewer' }
+  | { type: 'room-leave', roomId: string }
+  | { type: 'room-state', room: DeskRoomSnapshot }
+  | { type: 'control-swap', sessionId?: string, roomId?: string, targetPeerId: string }
+  | { type: 'rtc-offer', sessionId?: string, roomId?: string, fromPeerId: string, targetPeerId?: string, sdp: string }
+  | { type: 'rtc-answer', sessionId?: string, roomId?: string, fromPeerId: string, targetPeerId?: string, sdp: string }
+  | { type: 'rtc-ice', sessionId?: string, roomId?: string, fromPeerId: string, targetPeerId?: string, candidate: Record<string, unknown> }
+  | { type: 'cursor-presence', sessionId?: string, roomId?: string, cursor: DeskPeerCursor }
+  | { type: 'annotation', sessionId?: string, roomId?: string, stroke: DeskAnnotationStroke }
   | { type: 'disconnect', sessionId?: string, reason?: string }
   | { type: 'ping', ts: number }
   | { type: 'pong', ts: number }
