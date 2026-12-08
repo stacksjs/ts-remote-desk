@@ -1,6 +1,7 @@
 import type { Server, ServerWebSocket } from 'bun'
-import type { DeskAccessMode, DeskWireMessage } from './types'
+import type { DeskAccessMode, DeskRoomParticipant, DeskRoomSnapshot, DeskWireMessage } from './types'
 import { randomUUID } from 'node:crypto'
+import { decodeBinaryFrame } from './binary'
 import { isValidDeskId, normalizeDeskId } from './identity'
 
 export interface DeskSocketData {
@@ -8,10 +9,35 @@ export interface DeskSocketData {
   role: 'unknown' | 'host' | 'viewer'
   deskId?: string
   sessionId?: string
+  roomId?: string
+  peerId?: string
   name?: string
   os?: string
   accessMode?: DeskAccessMode
 }
+
+interface ActiveRoomMember {
+  peerId: string
+  name: string
+  os: string
+  color: string
+  role: 'host' | 'driver' | 'viewer'
+  audioMuted?: boolean
+  joinedAt: number
+  ws: ServerWebSocket<DeskSocketData>
+}
+
+interface ActiveRoom {
+  roomId: string
+  hostPeerId: string
+  driverPeerId: string
+  members: Map<string, ActiveRoomMember>
+  createdAt: number
+}
+
+const ROOM_COLORS = ['#2dd4bf', '#38bdf8', '#a78bfa', '#f472b6', '#fbbf24', '#34d399', '#fb7185', '#60a5fa', '#c084fc', '#f97316']
+const MAX_ROOM_PARTICIPANTS = 10
+const ROOM_ID_RE = /^[a-z0-9][a-z0-9-]{1,47}$/i
 
 interface ActiveHost {
   deskId: string
@@ -74,6 +100,7 @@ export class DeskRelay {
   private readonly hosts = new Map<string, ActiveHost>()
   private readonly pending = new Map<string, PendingRequest>()
   private readonly sessions = new Map<string, ActiveSession>()
+  private readonly rooms = new Map<string, ActiveRoom>()
   private readonly ipConnections = new Map<string, number>()
   private readonly connectAttempts = new Map<string, number[]>()
 
@@ -103,6 +130,10 @@ export class DeskRelay {
     return this.sessions.size
   }
 
+  get activeRoomCount(): number {
+    return this.rooms.size
+  }
+
   get pendingRequestCount(): number {
     return this.pending.size
   }
@@ -123,6 +154,7 @@ export class DeskRelay {
             status: 'ok',
             hostsOnline: this.hosts.size,
             activeSessions: this.sessions.size,
+            activeRooms: this.rooms.size,
           })
         }
         if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
@@ -142,7 +174,12 @@ export class DeskRelay {
       websocket: {
         maxPayloadLength: this.maxPayloadLength,
         idleTimeout: 60,
-        message: (ws, raw) => this.handleMessage(ws, String(raw)),
+        message: (ws, raw) => {
+          if (typeof raw === 'string')
+            this.handleMessage(ws, raw)
+          else
+            this.handleBinaryMessage(ws, raw instanceof Uint8Array ? raw : new Uint8Array(raw))
+        },
         close: ws => this.handleClose(ws),
       },
     })
@@ -164,8 +201,92 @@ export class DeskRelay {
     this.hosts.clear()
     this.pending.clear()
     this.sessions.clear()
+    this.rooms.clear()
     this.ipConnections.clear()
     this.connectAttempts.clear()
+  }
+
+  /** Route a zero-base64 `NFRM` binary frame from an authorized host to its viewer or room peers. */
+  handleBinaryMessage(ws: ServerWebSocket<DeskSocketData>, raw: Uint8Array): void {
+    const decoded = decodeBinaryFrame(raw)
+    if (!decoded)
+      return
+    const { sessionId, roomId } = decoded.header
+    if (sessionId) {
+      const session = this.sessions.get(sessionId)
+      if (session && ws === session.host) {
+        try { session.viewer.send(raw) }
+        catch {}
+      }
+      return
+    }
+    if (roomId) {
+      const room = this.rooms.get(roomId.toLowerCase())
+      if (!room)
+        return
+      const hostMember = room.members.get(room.hostPeerId)
+      if (!hostMember || hostMember.ws !== ws)
+        return
+      for (const member of room.members.values()) {
+        if (member.ws !== ws) {
+          try { member.ws.send(raw) }
+          catch {}
+        }
+      }
+    }
+  }
+
+  private toRoomSnapshot(room: ActiveRoom): DeskRoomSnapshot {
+    const participants: DeskRoomParticipant[] = [...room.members.values()].map(m => ({
+      peerId: m.peerId,
+      name: m.name,
+      os: m.os,
+      color: m.color,
+      role: m.role,
+      audioMuted: m.audioMuted,
+      joinedAt: m.joinedAt,
+    }))
+    return {
+      roomId: room.roomId,
+      hostPeerId: room.hostPeerId,
+      driverPeerId: room.driverPeerId,
+      participants,
+      createdAt: room.createdAt,
+    }
+  }
+
+  private broadcastRoomState(room: ActiveRoom): void {
+    const msg: DeskWireMessage = { type: 'room-state', room: this.toRoomSnapshot(room) }
+    for (const member of room.members.values())
+      this.send(member.ws, msg)
+  }
+
+  private leaveRoom(ws: ServerWebSocket<DeskSocketData>): void {
+    const roomId = ws.data.roomId
+    const peerId = ws.data.peerId
+    if (!roomId || !peerId)
+      return
+    ws.data.roomId = undefined
+    const room = this.rooms.get(roomId)
+    if (!room)
+      return
+    room.members.delete(peerId)
+    if (room.members.size === 0) {
+      this.rooms.delete(roomId)
+      return
+    }
+    const nextFirst = [...room.members.values()][0]!
+    if (room.hostPeerId === peerId) {
+      room.hostPeerId = nextFirst.peerId
+      nextFirst.role = 'host'
+    }
+    if (room.driverPeerId === peerId) {
+      room.driverPeerId = room.hostPeerId
+      const driver = room.members.get(room.driverPeerId)
+      if (driver && driver.role !== 'host')
+        driver.role = 'driver'
+    }
+    this.broadcastRoomState(room)
   }
 
   private resolveClientIp(req: Request, server: Server<DeskSocketData>): string {
@@ -363,7 +484,156 @@ export class DeskRelay {
         return
       }
 
-      case 'frame': {
+      case 'presence-query': {
+        const ids = Array.isArray(msg.deskIds) ? msg.deskIds.slice(0, 64) : []
+        const online: Record<string, { online: boolean, name?: string, os?: string }> = {}
+        for (const rawId of ids) {
+          const id = normalizeDeskId(String(rawId || ''))
+          if (!isValidDeskId(id))
+            continue
+          const host = this.hosts.get(id)
+          if (host && host.ws.readyState === 1)
+            online[id] = { online: true, name: host.name, os: host.os }
+          else
+            online[id] = { online: false }
+        }
+        this.send(ws, { type: 'presence-status', online })
+        return
+      }
+
+      case 'room-join': {
+        const roomId = String(msg.roomId || '').trim().toLowerCase()
+        if (!ROOM_ID_RE.test(roomId)) {
+          this.send(ws, { type: 'error', message: 'Invalid room ID' })
+          return
+        }
+        if (ws.data.roomId && ws.data.roomId !== roomId)
+          this.leaveRoom(ws)
+        let room = this.rooms.get(roomId)
+        if (!room) {
+          const peerId = String(msg.peerId || randomUUID()).slice(0, 48)
+          room = {
+            roomId,
+            hostPeerId: peerId,
+            driverPeerId: peerId,
+            members: new Map(),
+            createdAt: Date.now(),
+          }
+          this.rooms.set(roomId, room)
+        }
+        const peerId = String(msg.peerId || randomUUID()).slice(0, 48)
+        if (!room.members.has(peerId) && room.members.size >= MAX_ROOM_PARTICIPANTS) {
+          this.send(ws, { type: 'error', message: `Room is full (max ${MAX_ROOM_PARTICIPANTS} participants)` })
+          return
+        }
+        const color = ROOM_COLORS[room.members.size % ROOM_COLORS.length] || '#2dd4bf'
+        const isHost = room.hostPeerId === peerId
+        const member: ActiveRoomMember = {
+          peerId,
+          name: String(msg.name || 'Guest').slice(0, 64),
+          os: String(msg.os || 'Web').slice(0, 64),
+          color,
+          role: isHost ? 'host' : room.driverPeerId === peerId ? 'driver' : 'viewer',
+          joinedAt: Date.now(),
+          ws,
+        }
+        room.members.set(peerId, member)
+        ws.data.roomId = roomId
+        ws.data.peerId = peerId
+        this.broadcastRoomState(room)
+        return
+      }
+
+      case 'room-leave': {
+        this.leaveRoom(ws)
+        return
+      }
+
+      case 'control-swap': {
+        if (msg.roomId) {
+          const room = this.rooms.get(msg.roomId.toLowerCase())
+          if (!room)
+            return
+          const sender = ws.data.peerId ? room.members.get(ws.data.peerId) : undefined
+          if (!sender || (sender.peerId !== room.hostPeerId && sender.peerId !== room.driverPeerId))
+            return
+          const target = room.members.get(msg.targetPeerId)
+          if (!target)
+            return
+          room.driverPeerId = target.peerId
+          for (const m of room.members.values()) {
+            m.role = m.peerId === room.hostPeerId
+              ? 'host'
+              : m.peerId === room.driverPeerId
+                ? 'driver'
+                : 'viewer'
+          }
+          this.broadcastRoomState(room)
+          return
+        }
+        if (msg.sessionId) {
+          const session = this.sessions.get(msg.sessionId)
+          if (!session || (ws !== session.host && ws !== session.viewer))
+            return
+          const peer = ws === session.host ? session.viewer : session.host
+          this.send(peer, msg)
+        }
+        return
+      }
+
+      case 'rtc-offer':
+      case 'rtc-answer':
+      case 'rtc-ice': {
+        if (msg.roomId) {
+          const room = this.rooms.get(msg.roomId.toLowerCase())
+          if (!room || !ws.data.peerId || !room.members.has(ws.data.peerId))
+            return
+          if (msg.targetPeerId) {
+            const target = room.members.get(msg.targetPeerId)
+            if (target)
+              this.send(target.ws, msg)
+          }
+          else {
+            for (const member of room.members.values()) {
+              if (member.ws !== ws)
+                this.send(member.ws, msg)
+            }
+          }
+          return
+        }
+        if (msg.sessionId) {
+          const session = this.sessions.get(msg.sessionId)
+          if (!session || (ws !== session.host && ws !== session.viewer))
+            return
+          const peer = ws === session.host ? session.viewer : session.host
+          this.send(peer, msg)
+        }
+        return
+      }
+
+      case 'cursor-presence':
+      case 'annotation': {
+        if (msg.roomId) {
+          const room = this.rooms.get(msg.roomId.toLowerCase())
+          if (!room || !ws.data.peerId || !room.members.has(ws.data.peerId))
+            return
+          for (const member of room.members.values()) {
+            if (member.ws !== ws)
+              this.send(member.ws, msg)
+          }
+          return
+        }
+        if (msg.sessionId) {
+          const session = this.sessions.get(msg.sessionId)
+          if (!session || (ws !== session.host && ws !== session.viewer))
+            return
+          const peer = ws === session.host ? session.viewer : session.host
+          this.send(peer, msg)
+        }
+        return
+      }
+
+      case 'displays-info': {
         const session = this.sessions.get(msg.sessionId)
         if (!session || ws !== session.host)
           return
@@ -371,7 +641,40 @@ export class DeskRelay {
         return
       }
 
-      case 'input':
+      case 'frame': {
+        const session = this.sessions.get(msg.sessionId)
+        if (session && ws === session.host) {
+          this.send(session.viewer, msg)
+          return
+        }
+        const room = this.rooms.get(msg.sessionId.toLowerCase())
+        if (room) {
+          const hostMember = room.members.get(room.hostPeerId)
+          if (hostMember && hostMember.ws === ws) {
+            for (const member of room.members.values()) {
+              if (member.ws !== ws)
+                this.send(member.ws, msg)
+            }
+          }
+        }
+        return
+      }
+
+      case 'input': {
+        const session = this.sessions.get(msg.sessionId)
+        if (session && ws === session.viewer) {
+          this.send(session.host, msg)
+          return
+        }
+        const room = this.rooms.get(msg.sessionId.toLowerCase())
+        if (room && ws.data.peerId && ws.data.peerId === room.driverPeerId) {
+          const hostMember = room.members.get(room.hostPeerId)
+          if (hostMember && hostMember.ws !== ws)
+            this.send(hostMember.ws, msg)
+        }
+        return
+      }
+
       case 'quality':
       case 'display': {
         const session = this.sessions.get(msg.sessionId)
@@ -438,6 +741,8 @@ export class DeskRelay {
         }
       }
     }
+
+    this.leaveRoom(ws)
 
     for (const [id, session] of this.sessions) {
       if (session.host === ws || session.viewer === ws) {
