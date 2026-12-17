@@ -59,10 +59,10 @@
     "format:fix": "bunx --bun pickier . --format --write"
   },
   "devDependencies": {
-    "better-dx": "^0.2.40",
+    "better-dx": "^0.2.47",
     "bun-plugin-dtsx": "^0.11.38"
   },
   "overrides": {
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
